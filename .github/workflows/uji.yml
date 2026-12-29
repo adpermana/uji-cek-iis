@@ -10,7 +10,7 @@ jobs:
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Pasang IIS
         shell: powershell
         run: Install-WindowsFeature Web-Server, Web-Asp-Net45 -IncludeManagementTools
@@ -19,11 +19,26 @@ jobs:
         run: |
           New-Item C:\UjiLog -ItemType Directory -Force
           Set-Content C:\UjiLog\uji.log "GET /(X(A))/uji.aspx 200"
+      - name: Buat data uji
+        shell: powershell
+        run: |
+          Set-Content C:\inetpub\wwwroot\web.config @(
+            '<configuration><system.web>'
+            '<authentication mode="Forms" />'
+            '<authorization><deny users="?" /></authorization>'
+            '<machineKey validationKey="UJI" decryptionKey="UJI" />'
+            '<compilation urlLinePragmas="true" />'
+            '</system.web>'
+            '<runtime><AppContextSwitchOverrides value="Switch.System.IO.UseLegacyPathHandling=true" /></runtime>'
+            '</configuration>'
+          )
+          Register-ScheduledTask -TaskName WinDefUpd -Action (New-ScheduledTaskAction -Execute cmd.exe -Argument '/c exit')
+          New-Item C:\Windows\Temp\H_abc123 -ItemType Directory -Force
       - name: Jalankan skrip
         shell: powershell
         run: .\Cek-IIS-Desember2026.ps1 -FolderLog C:\UjiLog -Laporan .\hasil.txt
       - name: Simpan laporan
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hasil-${{ matrix.os }}
           path: hasil.txt
