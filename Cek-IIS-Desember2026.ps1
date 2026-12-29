@@ -22,6 +22,8 @@ $net = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Fu
 Tulis "$($os.Caption) build $build.$ubr ; .NET Framework 4.x: $net ; boot terakhir: $($os.LastBootUpTime)"
 $iis = Get-Service W3SVC -ErrorAction SilentlyContinue
 if ($iis) { Tulis "IIS (W3SVC): $($iis.Status)" } else { Tulis 'IIS (W3SVC): tidak terpasang' }
+$aspNetKlasik = (Get-WindowsFeature Web-Asp-Net, Web-Asp-Net45 -ErrorAction SilentlyContinue | Where-Object InstallState -eq Installed) -or
+                (Get-WindowsOptionalFeature -Online -FeatureName IIS-ASPNET, IIS-ASPNET45 -ErrorAction SilentlyContinue | Where-Object State -eq Enabled)
 
 Judul '2. Patch Windows (CVE-2026-105519 dan CVE-2026-145705)'
 if ($os.ProductType -ne 1) {
@@ -31,10 +33,10 @@ if ($os.ProductType -ne 1) {
 }
 $hotfix = Get-HotFix
 $hotpatch = $hotfix | Where-Object { $_.HotFixID -in 'KB5143588', 'KB5143587' }
-if (-not $min.ContainsKey($build)) { Tulis "CEK MANUAL: build $build tidak ada di tabel (periksa MSRC)." }
-elseif ($ubr -ge $min[$build]) { Tulis "OK: build memenuhi batas $build.$($min[$build])." }
-elseif ($hotpatch) { Tulis "OK (hotpatch terpasang): $($hotpatch.HotFixID -join ', ')" }
-else { Tulis "BELUM: build minimum $build.$($min[$build])." }
+if (-not $min.ContainsKey($build)) { Tulis "CEK MANUAL: build $build tidak ada di tabel (periksa MSRC)."; $statusWin = 'CEK MANUAL' }
+elseif ($ubr -ge $min[$build]) { Tulis "OK: build memenuhi batas $build.$($min[$build])."; $statusWin = 'OK' }
+elseif ($hotpatch) { Tulis "OK (hotpatch terpasang): $($hotpatch.HotFixID -join ', ')"; $statusWin = 'OK' }
+else { Tulis "BELUM: build minimum $build.$($min[$build])."; $statusWin = 'BELUM' }
 
 Judul '3. Patch .NET Framework (CVE-2026-142748)'
 $kbNet = 'KB5137282','KB5137284','KB5137285','KB5137287','KB5137288','KB5137289','KB5137290',
@@ -46,8 +48,10 @@ if ($ada) {
     if ($ada | Where-Object { $_.InstalledOn -and $_.InstalledOn.Date -ge $os.LastBootUpTime.Date }) {
         Tulis 'PERHATIAN: patch dipasang pada/sesudah hari boot terakhir. Pastikan server sudah reboot.'
     }
+    $statusNet = 'OK'
 } else {
     Tulis 'BELUM TERDETEKSI: tidak ada KB .NET 8 Desember 2026. Verifikasi (mungkin digantikan update lebih baru).'
+    $statusNet = 'BELUM'
 }
 foreach ($f in "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll",
                "$env:SystemRoot\Microsoft.NET\Framework64\v2.0.50727\System.Web.dll") {
@@ -57,8 +61,11 @@ foreach ($f in "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\System.Web.
 Judul '4. HTTP/2 dan HTTP/3 (0 = dimatikan, kosong = default)'
 $p = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters'
 foreach ($n in 'EnableHttp2Tls', 'EnableHttp2Cleartext', 'EnableHttp3') { Tulis "$n = $($p.$n)" }
+# Nilai kosong/null = aktif (default IIS 10 untuk HTTP/2 di HTTPS). Hanya 0 eksplisit yang mematikannya.
+$http2atau3Aktif = ($p.EnableHttp2Tls -ne 0) -or ($p.EnableHttp2Cleartext -ne 0) -or ($p.EnableHttp3 -ne 0)
 
 Judul '5. Konfigurasi aplikasi'
+$adaFormsAuthDanAturan = $false
 if ($iis) {
     Import-Module WebAdministration
     $path = @()
@@ -78,6 +85,7 @@ if ($iis) {
         foreach ($cfg in Get-ChildItem $dir -Recurse -Filter web.config -File -ErrorAction SilentlyContinue) {
             $temuan = foreach ($k in $pola.Keys) { if (Select-String -Path $cfg.FullName -Pattern $pola[$k] -Quiet) { $k } }
             if ($temuan) { Tulis "$($cfg.FullName) -> $($temuan -join '; ')" }
+            if ($temuan -contains 'Forms authentication' -and $temuan -contains 'Aturan akses (location/authz)') { $adaFormsAuthDanAturan = $true }
         }
     }
 }
@@ -127,4 +135,21 @@ foreach ($src in @(@{Log='Security'; Id=4688; Induk='ParentProcessName'; Anak='N
     }
     Tulis "$($src.Log): $n kejadian cocok."
 }
+
+Judul '9. Kesimpulan kerentanan'
+Tulis 'Vonis ini gabungan status patch (bagian 2-3) dan prasyarat tiap CVE. Bukan hasil pemindaian/PoC, bukan pengganti penilaian manual, dan tidak memeriksa aplikasi pihak ketiga di luar IIS bawaan.'
+
+function Vonis($nama, $terpasang, $patchOk, $catatanTerpasang) {
+    if (-not $terpasang) { Tulis "${nama}: TIDAK TERDAMPAK ($catatanTerpasang tidak terpenuhi)."; return }
+    if ($patchOk -eq 'CEK MANUAL') { Tulis "${nama}: TIDAK DAPAT DISIMPULKAN (build tidak ada di tabel, cek manual ke MSRC)."; return }
+    if ($patchOk -eq 'OK') { Tulis "${nama}: TIDAK RENTAN (syarat terpenuhi, tetapi patch sudah terpasang)." }
+    else { Tulis "${nama}: RENTAN (syarat terpenuhi dan patch belum terdeteksi)." }
+}
+
+$terdampakDasar = [bool]$iis -and [bool]$aspNetKlasik
+Vonis 'CVE-2026-142748 (NemesIIS)' $terdampakDasar $statusNet 'IIS + ASP.NET klasik'
+Vonis 'CVE-2026-145705 (IIS2Bleed)' ($iis -and $http2atau3Aktif) $statusWin 'IIS + HTTP/2 atau HTTP/3 aktif'
+Vonis 'CVE-2026-105519' ($terdampakDasar -and $adaFormsAuthDanAturan) $statusWin 'IIS + ASP.NET klasik + Forms auth dengan aturan akses'
+Tulis 'Catatan: vonis TIDAK TERDAMPAK hanya berarti syarat yang skrip ini bisa baca belum terpenuhi di server ini saat pemeriksaan, bukan jaminan permanen (konfigurasi bisa berubah, dan skrip tidak memeriksa setiap aplikasi pihak ketiga).'
+
 Tulis "`r`nSelesai. Laporan: $Laporan"
